@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::time::Duration;
@@ -17,18 +17,31 @@ use crate::lua::{self, SandboxLevel, CommandContext};
 pub fn parse_commands() -> Result<Vec<JCommandsList>, String> {
     let mut commands: Vec<JCommandsList> = Vec::new();
 
-    let commands_path = APP_DIR.join(config::COMMANDS_PATH);
-    let cmd_dirs = fs::read_dir(&commands_path)
-        .map_err(|e| format!("Error reading commands directory {:?}: {}", commands_path, e))?;
+    load_commands(&APP_DIR.join(config::COMMANDS_PATH))
+}
 
-    for entry in cmd_dirs.flatten() {
-        let cmd_path = entry.path();
+// Each sub-folder with a command.toml is a command pack.
+// Folders starting with "_" are ignored (templates, disabled commands).
+fn load_commands(commands_path: &Path) -> Result<Vec<JCommandsList>, String> {
+    let mut commands: Vec<JCommandsList> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    let mut cmd_dirs: Vec<PathBuf> = fs::read_dir(commands_path)
+        .map_err(|e| format!("Error reading commands directory {:?}: {}", commands_path, e))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    // stable order: on duplicate ids the same pack always wins
+    cmd_dirs.sort();
+
+    for cmd_path in cmd_dirs {
+        let dir_name = cmd_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let toml_file = cmd_path.join("command.toml");
-        
-        if !toml_file.exists() {
+
+        if dir_name.starts_with('_') || !toml_file.exists() {
             continue;
         }
-        
+
         let content = match fs::read_to_string(&toml_file) {
             Ok(c) => c,
             Err(e) => {
@@ -37,7 +50,8 @@ pub fn parse_commands() -> Result<Vec<JCommandsList>, String> {
             }
         };
 
-        let file: JCommandsList = match toml::from_str(&content) {
+        // Notepad on Windows may add a BOM
+        let file: JCommandsList = match toml::from_str(content.trim_start_matches('\u{feff}')) {
             Ok(f) => f,
             Err(e) => {
                 warn!("Failed to parse {}: {}", toml_file.display(), e);
@@ -45,10 +59,29 @@ pub fn parse_commands() -> Result<Vec<JCommandsList>, String> {
             }
         };
 
-        commands.push(JCommandsList {
-            path: cmd_path,
-            commands: file.commands,
-        });
+        let single = file.commands.len() == 1;
+        let mut valid = Vec::new();
+
+        for (i, mut cmd) in file.commands.into_iter().enumerate() {
+            if cmd.id.is_empty() {
+                cmd.id = if single { dir_name.clone() } else { format!("{}_{}", dir_name, i + 1) };
+            }
+            if cmd.cmd_type.is_empty() {
+                cmd.cmd_type = infer_type(&cmd, &cmd_path).to_string();
+            }
+
+            if let Err(e) = validate(&cmd) {
+                warn!("Skipping command '{}' in {}: {}", cmd.id, toml_file.display(), e);
+            } else if !seen_ids.insert(cmd.id.clone()) {
+                warn!("Skipping duplicate command id '{}' in {}", cmd.id, toml_file.display());
+            } else {
+                valid.push(cmd);
+            }
+        }
+
+        if !valid.is_empty() {
+            commands.push(JCommandsList { path: cmd_path, commands: valid });
+        }
     }
 
     if commands.is_empty() {
@@ -57,6 +90,46 @@ pub fn parse_commands() -> Result<Vec<JCommandsList>, String> {
         info!("Loaded {} command pack(s)", commands.len());
         Ok(commands)
     }
+}
+
+fn infer_type(cmd: &JCommand, cmd_path: &Path) -> &'static str {
+    if !cmd.url.is_empty() {
+        "url"
+    } else if !cmd.open.is_empty() {
+        "open"
+    } else if !cmd.cli_cmd.is_empty() {
+        "cli"
+    } else if !cmd.exe_path.is_empty() {
+        "ahk"
+    } else if !cmd.script.is_empty() || cmd_path.join("script.lua").exists() {
+        "lua"
+    } else {
+        ""
+    }
+}
+
+fn validate(cmd: &JCommand) -> Result<(), String> {
+    let required = match cmd.cmd_type.as_str() {
+        "url" => Some(("url", &cmd.url)),
+        "open" => Some(("open", &cmd.open)),
+        "cli" => Some(("cli_cmd", &cmd.cli_cmd)),
+        "ahk" => Some(("exe_path", &cmd.exe_path)),
+        "lua" | "voice" | "terminate" | "stop_chaining" => None,
+        "" => return Err("add one of: url, open, cli_cmd, exe_path, script".into()),
+        other => return Err(format!("unknown type '{}'", other)),
+    };
+
+    if let Some((field, value)) = required {
+        if value.is_empty() {
+            return Err(format!("field '{}' is required", field));
+        }
+    }
+
+    if cmd.phrases.values().all(|list| list.is_empty()) {
+        return Err("no phrases".into());
+    }
+
+    Ok(())
 }
 
 
@@ -192,6 +265,29 @@ pub fn execute_cli(cmd: &str, args: &[String]) -> std::io::Result<Child> {
     }
 }
 
+// open a URL, program, file or folder with the system default handler
+pub fn open_target(target: &str, args: &[String]) -> std::io::Result<Child> {
+    if cfg!(target_os = "windows") {
+        if target.contains("://") {
+            // not via cmd: "&" in URLs would be treated as a command separator
+            Command::new("rundll32").arg("url.dll,FileProtocolHandler").arg(target).spawn()
+        } else {
+            Command::new("cmd").args(["/C", "start", ""]).arg(target).args(args).spawn()
+        }
+    } else if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg(target);
+        if !args.is_empty() {
+            command.arg("--args").args(args);
+        }
+        command.spawn()
+    } else if Path::new(target).is_file() && !args.is_empty() {
+        Command::new(target).args(args).spawn()
+    } else {
+        Command::new("xdg-open").arg(target).spawn()
+    }
+}
+
 pub fn execute_command(cmd_path: &PathBuf, cmd_config: &JCommand, phrase: Option<&str>, slots: Option<&HashMap<String, SlotValue>>) -> Result<bool, String> {
     // execute command by the type
     match cmd_config.cmd_type.as_str() {
@@ -204,6 +300,14 @@ pub fn execute_command(cmd_path: &PathBuf, cmd_config: &JCommand, phrase: Option
         "lua" => {
             execute_lua_command(cmd_path, cmd_config, phrase, slots)
         }
+
+        "url" => open_target(&cmd_config.url, &[])
+            .map(|_| true)
+            .map_err(|e| format!("Open URL error: {}", e)),
+
+        "open" => open_target(&cmd_config.open, &cmd_config.exe_args)
+            .map(|_| true)
+            .map_err(|e| format!("Open error: {}", e)),
 
         // AutoHotkey command
         // @TODO: Consider adding ahk source files execution?
@@ -315,5 +419,42 @@ fn execute_lua_command(
             error!("Lua command {} failed: {}", cmd_config.id, e);
             Err(e.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(root: &Path, name: &str, toml: &str) {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("command.toml"), toml).unwrap();
+    }
+
+    #[test]
+    fn loads_short_format_and_skips_broken_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        pack(root, "youtube", "\u{feff}[[commands]]\nurl = \"https://youtube.com\"\nphrases = [\"открой ютуб\"]\n");
+        pack(root, "zz_copy", "[[commands]]\nid = \"youtube\"\nurl = \"https://a.b\"\nphrases = [\"x\"]\n");
+        pack(root, "broken", "[[commands]]\nphrases = [\"x\"]\n");
+        pack(root, "_off", "[[commands]]\nurl = \"https://a.b\"\nphrases = [\"x\"]\n");
+
+        let loaded = load_commands(root).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let cmd = &loaded[0].commands[0];
+        assert_eq!((cmd.id.as_str(), cmd.cmd_type.as_str()), ("youtube", "url"));
+        assert_eq!(cmd.get_phrases("ru").as_slice(), ["открой ютуб"]);
+    }
+
+    #[test]
+    fn bundled_packs_still_load() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/commands");
+        let expected: usize = fs::read_dir(&root).unwrap().flatten()
+            .filter_map(|e| fs::read_to_string(e.path().join("command.toml")).ok())
+            .map(|t| t.lines().filter(|l| l.trim() == "[[commands]]").count())
+            .sum();
+        let loaded: usize = load_commands(&root).unwrap().iter().map(|p| p.commands.len()).sum();
+        assert_eq!(loaded, expected);
     }
 }

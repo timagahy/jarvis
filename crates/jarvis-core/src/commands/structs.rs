@@ -14,15 +14,25 @@ pub struct JCommandsList {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct JCommand {
+    // defaults to the folder name
+    #[serde(default)]
     pub id: String,
 
-    // Available command types are: "lua", "ahk", "cli", "voice", "terminate", "stop_chaining"
-    #[serde(rename = "type")]
+    // Available command types are: "lua", "ahk", "cli", "voice", "terminate", "stop_chaining", "url", "open"
+    // may be omitted: then it is inferred from the filled fields
+    #[serde(rename = "type", default)]
     pub cmd_type: String,
     
     #[serde(default)]
     pub description: String,
     
+    // for "url" type
+    #[serde(default)]
+    pub url: String,
+    // for "open" type: program, file or folder
+    #[serde(default)]
+    pub open: String,
+
     // for "ahk" type
     #[serde(default)]
     pub exe_path: String,
@@ -51,12 +61,12 @@ pub struct JCommand {
     #[serde(default)]
     pub timeout: u64,
 
-    // Multi-language sounds
-    #[serde(default)]
+    // Multi-language sounds (a plain list means "any language")
+    #[serde(default, deserialize_with = "list_or_map")]
     pub sounds: HashMap<String, Vec<String>>,
 
-    // Multi-language phrases
-    #[serde(default)]
+    // Multi-language phrases (a plain list means "any language")
+    #[serde(default, deserialize_with = "list_or_map")]
     pub phrases: HashMap<String, Vec<String>>,
 
     // Slot definitions: slot_name -> how to extract it
@@ -79,6 +89,9 @@ impl Clone for JCommand {
 
             cmd_type: self.cmd_type.clone(),
             description: self.description.clone(),
+
+            url: self.url.clone(),
+            open: self.open.clone(),
 
             exe_path: self.exe_path.clone(),
             exe_args: self.exe_args.clone(),
@@ -155,6 +168,24 @@ impl JCommand {
         // fallback to first available
         map.values().next().cloned().unwrap_or_default()
     }
+}
+
+// accepts both `phrases = [..]` and `phrases.ru = [..]`
+fn list_or_map<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrMap {
+        List(Vec<String>),
+        Map(HashMap<String, Vec<String>>),
+    }
+
+    Ok(match ListOrMap::deserialize(deserializer)? {
+        ListOrMap::List(list) => HashMap::from([("*".to_string(), list)]),
+        ListOrMap::Map(map) => map,
+    })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
