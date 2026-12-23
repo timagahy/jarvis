@@ -6,6 +6,7 @@ use std::process::{Child, Command};
 
 use seqdiff::ratio;
 
+pub mod editor;
 mod structs;
 pub use structs::*;
 

@@ -94,6 +94,9 @@ fn main() {
             // commands
             tauri_commands::get_commands_count,
             tauri_commands::get_commands_list,
+            tauri_commands::list_editable_commands,
+            tauri_commands::save_command,
+            tauri_commands::delete_command,
 
             // voices
             tauri_commands::list_voices,

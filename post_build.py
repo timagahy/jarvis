@@ -61,6 +61,8 @@ def files_differ(src, dst):
 
 def sync_directory(src_dir, dst_dir):
     """sync dst_dir to match src_dir: copy new/changed, remove orphans"""
+    # commands are also edited in the GUI: never delete or overwrite newer ones
+    keep = os.path.basename(os.path.normpath(dst_dir)) == "commands"
     copied = 0
     updated = 0
     removed = 0
@@ -77,6 +79,11 @@ def sync_directory(src_dir, dst_dir):
             src_file = os.path.join(root, f)
             dst_file = os.path.join(dst_root, f)
 
+            if keep and f == "command.toml" and os.path.exists(dst_file + ".bak") and not os.path.exists(dst_file):
+                continue  # deleted in the GUI
+            if keep and os.path.exists(dst_file) and os.path.getmtime(src_file) <= os.path.getmtime(dst_file):
+                continue
+
             if not os.path.exists(dst_file):
                 shutil.copy2(src_file, dst_file)
                 copied += 1
@@ -85,7 +92,7 @@ def sync_directory(src_dir, dst_dir):
                 updated += 1
 
     # walk destination, remove files/dirs not in source
-    for root, dirs, files in os.walk(dst_dir, topdown=False):
+    for root, dirs, files in ([] if keep else os.walk(dst_dir, topdown=False)):
         rel_root = os.path.relpath(root, dst_dir)
         src_root = os.path.join(src_dir, rel_root) if rel_root != "." else src_dir
 
